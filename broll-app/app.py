@@ -2,9 +2,11 @@
 """B-roll: app local para ver, buscar y organizar los clips por cliente.
 
 Uso: python3 app.py [carpeta]        (por defecto ~/B-roll)
-Solo se abre en esta computadora; nada se sube a internet.
+Se abre en esta computadora y, con una clave, en celulares del mismo Wi-Fi.
+Nada se sube a internet.
 """
-import json, mimetypes, os, re, shutil, subprocess, sys, threading, unicodedata, webbrowser
+import hmac, json, mimetypes, os, re, secrets, shutil, socket, subprocess, sys, threading, unicodedata, webbrowser
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -15,6 +17,7 @@ AQUI = Path(__file__).resolve().parent
 args = [a for a in sys.argv[1:] if not a.startswith('--')]
 RAIZ = Path(os.path.abspath(Path(args[0] if args else '~/B-roll').expanduser()))
 PUERTO = int(os.environ.get('BROLL_PUERTO', 4780))
+CLAVE = ''   # se llena al arrancar
 MEDIOS = EXT | {'.jpg'}
 EDITABLES = {'titulo': str, 'descripcion': str, 'tipo': str, 'notas': str, 'uso': list, 'etiquetas': list}
 # nombres bien escritos para carpetas que ya existían (los nuevos se guardan en config.json)
@@ -35,6 +38,29 @@ def slug(s):
 def config():
     p = RAIZ / 'config.json'
     return json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+
+
+def leer_clave():
+    """Clave para entrar desde el celular. Se guarda fuera del banco de clips por si esa carpeta se comparte."""
+    p = Path(os.environ.get('BROLL_CLAVE') or '~/.broll-clave').expanduser()
+    if p.exists() and len(p.read_text().strip()) >= 20: return p.read_text().strip()
+    clave = secrets.token_urlsafe(18)
+    with open(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f: f.write(clave)
+    return clave
+
+
+def ligas():
+    """Direcciones para el celular: primero la que no cambia (nombre de la Mac), luego la numérica."""
+    hosts = []
+    if sys.platform == 'darwin':
+        n = subprocess.run(['scutil', '--get', 'LocalHostName'], capture_output=True, text=True).stdout.strip()
+        if n: hosts.append(f'{n}.local')
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('10.255.255.255', 1)); ip = s.getsockname()[0]   # no manda nada; solo dice qué IP usaría
+        if not ip.startswith('127.'): hosts.append(ip)
+    except OSError: pass
+    return [f'http://{h}:{PUERTO}/?k={CLAVE}' for h in hosts]
 
 
 def carpetas(p):
@@ -74,8 +100,7 @@ def datos():
                 clips.append({**c, 'cliente': cli.name, 'proyecto': d.name, 'original': url(c['archivo']),
                               'mini': url(c.get('miniatura')), 'prev': url(c.get('preview')),
                               'falta': not (d / c['archivo']).exists()})
-    return {'raiz': str(RAIZ), 'clientes': clientes, 'clips': clips, 'trabajo': trabajo,
-            'mac': sys.platform == 'darwin'}
+    return {'raiz': str(RAIZ), 'clientes': clientes, 'clips': clips, 'trabajo': trabajo}
 
 
 def carpeta(cli, pro):
@@ -146,21 +171,42 @@ ACCIONES = {'/api/crear': crear_proyecto, '/api/clip': editar, '/api/finder': fi
             '/api/revisar': lambda b: revisar() or {}}
 
 
+SIN_CLAVE = """<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>B-roll</title><body style="font:17px/1.5 system-ui;padding:15vh 24px;max-width:460px;margin:auto">
+<h1 style="font-size:22px">Escanea el código para entrar</h1>
+<p>En tu computadora abre B-roll, toca Celular y escanea el código con la cámara.</p>"""
+
+
 class App(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
 
     def permitido(self):
-        """Solo esta computadora, y solo esta página (no otra web abierta en el navegador)."""
-        ok = {f'localhost:{PUERTO}', f'127.0.0.1:{PUERTO}'}; o = self.headers.get('Origin')
-        if self.headers.get('Host') in ok and (not o or urlsplit(o).netloc in ok): return True
+        """Esta computadora entra directo; los demás aparatos, con la clave del QR.
+        Nunca acepta pedidos de otra página web abierta en el navegador."""
+        host, o = self.headers.get('Host', ''), self.headers.get('Origin')
+        self.local = self.client_address[0] == '127.0.0.1' and host in (f'localhost:{PUERTO}', f'127.0.0.1:{PUERTO}')
+        self.galleta = False
+        if not o or urlsplit(o).netloc == host:
+            if self.local: return True
+            u = urlsplit(self.path); igual = lambda k: hmac.compare_digest(k.encode(), CLAVE.encode())
+            if self.command == 'GET' and u.path == '/' and igual(parse_qs(u.query).get('k', [''])[0]):
+                self.galleta = True; return True
+            try: g = SimpleCookie(self.headers.get('Cookie', '')).get('broll')
+            except Exception: g = None
+            if g and igual(g.value): return True
         self.close_connection = True
+        if self.command == 'GET' and urlsplit(self.path).path == '/':
+            self.responder(SIN_CLAVE.encode(), 403, 'text/html; charset=utf-8'); return False
         self.responder({'error': 'No permitido'}, 403)
 
     def responder(self, cuerpo, codigo=200, tipo='application/json; charset=utf-8'):
         if not isinstance(cuerpo, bytes): cuerpo = json.dumps(cuerpo, ensure_ascii=False).encode()
         self.send_response(codigo); self.send_header('Content-Type', tipo)
         self.send_header('Content-Length', str(len(cuerpo))); self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        if getattr(self, 'galleta', False):
+            self.send_header('Set-Cookie', f'broll={CLAVE}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax')
         self.end_headers(); self.wfile.write(cuerpo)
 
     def do_GET(self):
@@ -168,7 +214,10 @@ class App(BaseHTTPRequestHandler):
         ruta = unquote(urlsplit(self.path).path)
         try:
             if ruta == '/': self.responder((AQUI / 'index.html').read_bytes(), tipo='text/html; charset=utf-8')
-            elif ruta == '/api/datos': self.responder(datos())
+            elif ruta == '/qr.js': self.responder((AQUI / 'qr.js').read_bytes(), tipo='text/javascript; charset=utf-8')
+            elif ruta == '/api/datos':
+                self.responder({**datos(), 'local': self.local, 'mac': self.local and sys.platform == 'darwin'})
+            elif ruta == '/api/celular' and self.local: self.responder({'ligas': ligas()})
             elif ruta.startswith('/archivo/'): self.archivo(ruta[9:])
             else: self.responder({'error': 'No existe'}, 404)
         except (BrokenPipeError, ConnectionResetError): self.close_connection = True
@@ -237,8 +286,10 @@ class App(BaseHTTPRequestHandler):
 
 
 def main():
+    global CLAVE
+    CLAVE = leer_clave()
     url = f'http://localhost:{PUERTO}'
-    try: srv = ThreadingHTTPServer(('127.0.0.1', PUERTO), App)
+    try: srv = ThreadingHTTPServer(('0.0.0.0', PUERTO), App)
     except OSError:
         print('La app ya estaba abierta:', url); webbrowser.open(url); return
     RAIZ.mkdir(parents=True, exist_ok=True)

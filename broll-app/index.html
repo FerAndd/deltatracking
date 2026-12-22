@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><title>B-roll</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="B-roll">
 <link rel="icon" href="data:,">
 <style>
 :root{--bg:#e9eaeb;--sup:#f8f8f8;--ink:#17191c;--mute:#5c6269;--line:#cfd2d5;--acc:#2446c8;--h:290px}
@@ -65,9 +66,11 @@ form h2{margin:0;font-size:18px}form p{margin:0}
 textarea{resize:vertical;min-height:58px}
 .pie{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 #nuevo{width:380px}
+.qr{background:#fff;border-radius:8px;padding:6px}.qr svg{display:block;width:100%;height:auto}
 #aviso{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);background:var(--ink);color:#fff;padding:9px 15px;border-radius:8px;z-index:9;max-width:90vw}
 body.soltar::after{content:"Suelta los clips aquí";position:fixed;inset:12px;z-index:20;border:3px dashed var(--acc);border-radius:14px;background:#e9eaebe8;display:grid;place-items:center;font-size:22px;font-weight:600}
-@media(max-width:760px){:root{--h:210px}header,main{padding-left:14px;padding-right:14px}
+@media(max-width:760px){.campo{font-size:16px}#bandeja{bottom:calc(12px + env(safe-area-inset-bottom))}
+ :root{--h:210px}header,main{padding-left:14px;padding-right:14px}
  .f1{flex-wrap:wrap;height:auto;gap:0 10px;padding-bottom:8px}.f1 .tabs{width:100%;height:44px}.der{width:100%}#q{flex:1;width:0}
  #det[open]{display:block;overflow:auto}#det form{max-height:none}.video{min-height:0}.video video{max-height:46dvh}
  #bandeja{overflow-x:auto}}
@@ -77,6 +80,7 @@ body.soltar::after{content:"Suelta los clips aquí";position:fixed;inset:12px;z-
  <div class="fila f1"><nav class="tabs" id="clientes" aria-label="Clientes"></nav>
   <div class="der"><input class="campo" id="q" type="search" placeholder="Buscar una toma" aria-label="Buscar una toma">
    <div class="pop"><button class="btn" id="bf" aria-expanded="false" aria-controls="panel">Filtros</button><div id="panel" hidden></div></div>
+   <button class="btn" id="bc" hidden>Celular</button>
    <button class="btn pri" id="bs">Agregar clips</button></div></div>
  <nav class="tabs" id="proyectos" aria-label="Proyectos"></nav>
 </header>
@@ -129,7 +133,7 @@ function pintar(){
  const tab=(on,t,d)=>`<button aria-pressed="${on}" ${d}>${esc(t)}</button>`;
  const cHTML=tab(!lugar.c,'Todo','data-c=""')+D.clientes.map(c=>tab(c.slug===lugar.c,c.nombre,`data-c="${esc(c.slug)}"`)).join('')+'<button data-nuevo="cliente">+ Cliente</button>';
  const pHTML=cl?(cl.proyectos.length>1?tab(!lugar.p,'Todos','data-p=""'):'')+cl.proyectos.map(p=>tab(p.slug===lugar.p||cl.proyectos.length===1,p.nombre,`data-p="${esc(p.slug)}"`)).join('')+'<button data-nuevo="proyecto">+ Proyecto</button>':'';
- pon('clientes',cHTML);pon('proyectos',pHTML);$('proyectos').hidden=!cl;
+ pon('clientes',cHTML);pon('proyectos',pHTML);$('proyectos').hidden=!cl;$('bc').hidden=!D.local;
  $('bf').textContent=filtros.size?`Filtros (${filtros.size})`:'Filtros';
  const aqui=D.clips.filter(c=>!lugar.c||c.cliente===lugar.c), uni=a=>[...new Set(a)].filter(Boolean).sort();
  const gr=(t,k,v)=>v.length?`<div class="gr"><b>${t}</b><div class="ops">${v.map(([x,n])=>`<button class="op" aria-pressed="${filtros.has(k+':'+x)}" data-f="${esc(k+':'+x)}">${esc(n)}</button>`).join('')}</div></div>`:'';
@@ -172,10 +176,20 @@ $('grid').addEventListener('pointerover',e=>{const v=e.target.closest('.ver');if
  v.insertBefore(x,v.querySelector('.dur'));x.play().catch(()=>{});v.addEventListener('pointerleave',()=>x.remove(),{once:true})});
 $('bandeja').onclick=intenta(async e=>{const a=e.target.dataset.b,S=[...sel].map(de);
  if(a==='limpiar'){sel.clear();pintar()}
- if(a==='copiar'){await navigator.clipboard.writeText('Usa estos clips de mi b-roll, en este orden:\n'+S.map((c,i)=>`${i+1}. ${c.titulo||'(sin título)'} | ${c.duracion} s | id: ${c.id} | ${D.raiz}/${c.cliente}/${c.proyecto}/${c.archivo}`).join('\n'));aviso('Lista copiada. Pégasela a Claude.')}
+ if(a==='copiar'){await copiar('Usa estos clips de mi b-roll, en este orden:\n'+S.map((c,i)=>`${i+1}. ${c.titulo||'(sin título)'} | ${c.duracion} s | id: ${c.id} | ${D.raiz}/${c.cliente}/${c.proyecto}/${c.archivo}`).join('\n'));aviso('Lista copiada. Pégasela a Claude.')}
  if(a==='usar')dialogo('Marcar como usados',`<label><b>¿En qué video salieron?</b><input class="campo" name="video" required value="${esc(ultimo)}"></label>`,'Marcar',async f=>{
   ultimo=f.get('video').trim();if(!ultimo)throw Error('Escribe el nombre del video.');
   for(const c of S)await api('/api/clip',{cliente:c.cliente,proyecto:c.proyecto,id:c.id,usado:ultimo});sel.clear();await cargar()})});
+
+/* el navegador del celular no da el portapapeles moderno sin https */
+async function copiar(t){if(navigator.clipboard)return navigator.clipboard.writeText(t);
+ const x=document.createElement('textarea');x.value=t;x.readOnly=true;x.style.cssText='position:fixed;top:0;opacity:0';document.body.append(x);x.select();x.setSelectionRange(0,t.length);
+ const ok=document.execCommand('copy');x.remove();if(!ok)throw Error('No se pudo copiar la lista.')}
+$('bc').onclick=intenta(async()=>{const {ligas}=await api('/api/celular');if(!ligas.length)throw Error('Conecta esta computadora al Wi-Fi y vuelve a intentar.');
+ if(!window.qrcode)await new Promise((s,n)=>{const j=document.createElement('script');j.src='/qr.js';j.onload=s;j.onerror=()=>n(Error('No se pudo hacer el código.'));document.head.append(j)});
+ const d=$('nuevo');d.innerHTML=`<form><h2>Abrir en tu celular</h2><p>Conecta el celular al mismo Wi-Fi y escanea el código con la cámara.</p><div class="qr" role="img" aria-label="Código QR"></div>${ligas[1]?'<button type="button" class="btn" data-otra>¿No abre? Probar otro código</button>':''}<p class="mute">Esta computadora debe estar prendida y con B-roll abierta. No compartas el código: quien lo tenga y esté en tu Wi-Fi puede ver y editar tus clips.</p><div class="pie"><button type="button" class="btn pri" data-x>Listo</button></div></form>`;
+ let i=0;const dibuja=()=>{const q=qrcode(0,'M');q.addData(ligas[i]);q.make();d.querySelector('.qr').innerHTML=q.createSvgTag({cellSize:4,margin:16,scalable:true})};dibuja();
+ d.querySelector('[data-otra]')?.addEventListener('click',()=>{i=1-i;dibuja()});d.querySelector('[data-x]').onclick=()=>d.close();d.showModal()});
 
 /* ventanas */
 function dialogo(t,campos,boton,hacer){const d=$('nuevo');
